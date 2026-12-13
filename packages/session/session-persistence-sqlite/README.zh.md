@@ -1,5 +1,5 @@
 ---
-description: "面向部署方与维护者的 SQLite 会话持久化说明，用于选择、配置或排查这个可选启用的分片行后端。"
+description: "在 SQLite 中以每个事件一行的方式保存并重新打开 Session 历史，可用 SQL 查询，导入现有 JSONL 历史，并协调并发的读者与写者。"
 kind: "package-reference"
 ---
 
@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-`dsh-session-persistence-sqlite` 是 `SessionPersistence` 服务的可选存储后端：它不按会话各留一个文件，而是把所有会话的持久事件日志统一保存在同一个 SQLite 数据库中。它与 JSONL 后端提供完全相同的逻辑 `SessionEvent` 流，因此选择它不会改变 agent loop、模型或回放的任何行为——打包、压缩与恢复都是存储内部细节。仅当单一可查询数据库适合你的部署时才选择它；任何已发布的组合都不会默认启用它。这是预发布提供方：它拒绝而非迁移不属于自己的数据库文件，而且其同步 Node SQLite 驱动会在读写时阻塞 JavaScript 线程。设置、容量评估与迁移指引在前；实现内部细节放在下方可折叠的开发者章节中。
+在 SQLite 中保存 Session 历史，并通过原有持久化 API 重新打开。每个事件存为一行，序号、类型和时间各占一列，因此数据库还能用 SQL 回答有关事件、token 用量、工具调用和上下文压缩的问题。现有 JSONL 历史在首次打开时导入，源文件保持不变。读者可以与活跃写者共享数据库；每个 Session 只允许一个写者。需要显式选择此提供者：内置 profile 继续使用 JSONL。
 
 ## 目录
 
@@ -17,7 +17,7 @@ kind: "package-reference"
 - [理解实现](#understand-the-implementation)
 - [进一步探索](#further-exploration)
 - [模型体验](#model-experience)
-- [已知限制与延期工作](#known-limitations-and-deferred-work)
+- [已知限制与待办](#known-limitations-and-deferred-work)
 - [开发备注](#dev-note)
 
 -----
@@ -25,59 +25,90 @@ kind: "package-reference"
 <a id="use-this-package"></a>
 ## 使用本包
 
-当组合需要由 SQLite 支撑的持久会话、且可以接受进程本地的同步数据库驱动时，挂载此提供方。常用路径是显式的：加载会话服务、挂载提供方，然后给出数据库路径。
-
-### 何时选择
-
-当本地部署受益于一个可查询数据库、而非每会话一个独立文件时，选择此后端。当消费方需要按会话产物时，请选择 JSONL 后端：本提供方的 `locate(meta)` 返回 `undefined`，不支持原始产物，也不暴露任何单会话文件。高并发服务在采用前还应考虑同步 SQLite 与压缩工作。
-
-### 磁盘占用与性能
-
-打包布局以部分 SQLite 本地延迟换取更小的可查询数据库。在 501 会话对比语料上，schema-19 布局占用 233.18 MB，SQLite 对比基线占用 438.31 MB，压缩 JSONL 占用 148.15 MB。全量写入约比 JSONL 快 2.3 倍，后缀读取也仍快得多；完整读取与 fork 则略慢于 JSONL。方法、完整指标与取舍由[持久化延迟与 page size 决策](../../../.agents/notes/implemented/architecture/2026-08-25-persistence-latency-and-page-size.zh.md)记录。
-
-磁盘成本换来的是结构化、可查询的会话历史视图：外部工具可以用 SQL 分析 `sessions` 与 `events`，按本提供方的方式解码物理行——这是内置全文搜索等功能的天然基础。
+为需要使用 SQLite 的 Session 存储根目录挂载此提供者。
 
 ### 最小配置
 
-先加载会话服务，再用数据库路径挂载提供方。除非位置允许依赖进程工作目录（相对路径从该目录解析），否则请使用绝对路径。`:memory:` 可用于进程内数据库，其内容随进程消失。
+在 profile patch 或 `--patch` 覆盖配置中禁用默认的 JSONL 提供者，并插入使用同一存储根目录的 SQLite 提供者：
 
 ```yaml
-- name: '@deepseek-ai/dsh-session'
-- name: '@deepseek-ai/dsh-session-persistence-sqlite'
-  config:
-    path: /absolute/path/to/sessions.db
+- id: session-persistence-jsonl
+  disabled: true
+
+- insert:
+    - id: session-persistence-sqlite
+      name: '@deepseek-ai/dsh-session-persistence-sqlite'
+      config:
+        root: !!js dshHomePath('sessions')
 ```
+
+fork 创建先排空本进程中的父写者，再在一个事务内引用已持久化的父前缀，并把 `endSeq` 之后的事件写入新的 Segment。读取打开与 fork 创建会等待本进程中正在关闭的父会话排空；排空或 flush 失败会停止创建。父会话后续写入仍属于父历史。前缀超过父会话已持久化事件数量时会拒绝创建；事务失败会回滚子会话并释放其写租约。若提交后路由发布失败，错误会说明历史仍已存储，可以重新打开 Session。
+
+数据库位于 `<root>/.segments/sessions.sqlite`。应用调用方继续使用 `ctx.sessionPersistence` 及其 Session 句柄。
 
 | 字段 | 默认值 | 含义 |
 |---|---|---|
-| `path` | 必填 | SQLite 数据库路径，或 `:memory:` |
-| `journalMode` | `wal` | 持久 journal mode：`wal`、`delete`、`truncate` 或 `persist` |
-| `busyTimeoutMs` | `5,000` | 等待另一连接锁的最长同步时间 |
-| `preparedSessionCacheSize` | `5` | 为恢复复用而保留的冷会话准备结果数量 |
-| `writeBatchMaxDelayMs` | `200` | 实时事件的固定聚合窗口，单位为毫秒 |
+| `root` | 必填 | 包含数据库和现有 JSONL 历史的存储根目录。 |
+| `compression` | `zstd` | 现有 JSONL 历史和新事件行的编码：`zstd` 在事件的 `data` 较大且压缩后更小时压缩它，`none` 存储 JSON 文本。已存的行按各自的 codec 解码。 |
+| `listConcurrency` | `3` | 旧历史元数据及路由记录的并发文件系统读取数。 |
+| `recovery` | `replace` | 数据库已损坏时的打开行为。`replace` 把损坏的文件移到一旁并开始一个空数据库，Session 仍然可用，字节仍可读回；`report` 拒绝打开，把存储根留给人工修复。锁定永远不算损坏，始终直接报告。 |
+| `coldAfterDays` | `30` | 将闲置满指定天数的 Session 归档，设为 `0` 则禁用归档。禁用会停止新增归档，但仍可打开现有归档。 |
 
-生成的[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-session-persistence-sqlite)是每个受支持字段及其 JSDoc 的穷尽式真源。
+生成的[配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-session-persistence-sqlite)记录了所有可用字段。
 
-### 迁移现有 JSONL 会话
+### 查询数据库
 
-没有内置迁移工具：JSONL 与 SQLite 是两个独立存储，没有任何机制在两者之间复制会话。由于两个后端实现相同的逻辑约定，你可以直接用持久化 API 迁移会话——在 JSONL 侧读取，在 SQLite 侧写入。每个组合只有一个后端服务于 `ctx.sessionPersistence`，因此两步请分两次运行或分两个进程执行：
+DSH 运行期间，可以用任何 SQLite 3.38 及以上的客户端以只读方式打开 `<root>/.segments/sessions.sqlite`。请查询 `session_*` 视图：fork 出的 Session 与父 Session 共享此前的事件，这些视图会解析这种共享，返回每个 Session 的完整历史。
 
-```text
-// Export — run against the JSONL composition, per session id:
-const { meta, events } = await ctx.sessionPersistence.load(id)
+| 视图 | 每行对应 | `session_id` 之外的列 |
+|---|---|---|
+| `session_summary` | Session | `created_at`、`cwd`、`parent_session`、`origin`、`agent_preset`、`inherited_count`、`event_count`、`last_event_time` |
+| `session_events` | 事件 | `seq`、`type`、`time`、`surface_op`、`source_seqs`、`ignorable`、`codec`、`data`、`event_no` |
+| `session_llm_calls` | 报告了用量的模型调用 | `seq`、`time`、`provider`、`model`、`turn`、`step`、`input_tokens`、`output_tokens`、`cache_read_tokens`、`cache_write_tokens`、`reasoning_tokens` |
+| `session_tools` | 工具调用，连同已存储的结果 | `seq`、`time`、`tool`、`turn`、`step`、`result_seq`、`is_error`、`error_code`、`duration_ms` |
+| `session_tool_calls` | 工具调用 | `seq`、`time`、`tool`、`turn`、`step` |
+| `session_tool_results` | 工具结果 | `seq`、`time`、`call_seq`（替换先前结果的结果为 NULL）、`is_error`、`error_code` |
+| `session_compactions` | 一次 prune 或 summary | `seq`、`time`、`kind`、`shadowed_tokens`、`shadowed_start`、`shadowed_end` |
 
-// Import — run against the SQLite composition, per exported session:
-await ctx.sessionPersistence.create(meta)
-await ctx.sessionPersistence.append(id, events)
+除 `session_summary` 和 `session_tools` 外，每个视图还返回 `segment_id`，即保存该行的 Segment。
+
+```sql
+SELECT tool, count(*) AS calls, sum(is_error) AS errors FROM session_tools WHERE session_id = ? GROUP BY tool;
+SELECT sum(input_tokens), sum(output_tokens) FROM session_llm_calls WHERE session_id = ?;
+SELECT seq, data ->> 'model' FROM session_events WHERE session_id = ? AND type = 'model/selection' AND codec = 0;
 ```
 
-用 `list()` 枚举已物化的会话。导出的事件 `seq` 从 0 开始连续，因此 `append` 可以一次性按序写入新会话；`load` 会先在源端提交所需的冷修复，导出的日志因此是平衡的。请把迁移当作一次性切换：确认导入的会话可以加载后，再把组合切换到 SQLite 提供方；之后继续写旧 JSONL 根目录会让两个存储分叉。
+时间为 Unix 毫秒。`codec` 为 `0` 时 `data` 是 JSON 文本，SQLite 的 JSON 运算符可以直接读取；`codec` 为 `1` 时是 Zstandard 字节。由损坏的帧布局升级而来的数据库还会有 `codec` 为 `255` 的行：`type` 是 `storage/unreadable`，`data` 是空 blob，每个无法解码的序号一行。这些行保持 Segment 的事件计数，出现在 `session_events` 中，也计入 `session_summary.event_count`；读取含这类行的 Session 会以存储损坏失败。存值达到 1,024 个字符且压缩后更小时会被压缩，所以最大的事件正是 JSON 运算符读不了的：从已筛选的查询里 `SELECT` 一个 `data ->> ...` 表达式，因为结果中只要有一行被压缩，整条语句就会以 `malformed JSON` 失败。加 `AND codec = 0` 跳过这些行，或改用派生表。`llm_calls`、`tool_calls`、`tool_results` 和 `compactions` 表中每个已存事件只出现一次，统计整个存储的总量时请使用这些表；对 `session_*` 视图跨所有 Session 求和，会把共享事件按继承它的 Session 各计一次。token 列是每次调用报告的用量；DSH 显示的数字仍以 `tokenUsage` projection 为准。
 
-### 启动与安全运行
+新建或升级后的数据库在首次打开时会被分析一次，此后每次关闭都会刷新已变更表的统计信息。缺少这些信息时，SQLite 会为每个工具调用读取整个 Segment 的全部结果，而不是查找派生索引：在含 84,000 次工具调用的存储上，`session_tools` 在分析前需要 2.3 秒，分析后为 22 毫秒。
 
-全新数据库直接初始化为 schema 版本 19，并使用 64 KiB page。已有文件不会被重新调参：任何其他版本、外来应用标识、无版本的非全新 schema 或意外 schema 对象，都会在任何数据暴露或变更之前被拒绝。本预发布提供方不提供迁移。每条语句和固定 pragma 都来自 `resources/sql/` 下打包的 `.sql` 资源，运行时的值以 SQLite 参数绑定，包代码从不拼装查询文本。
+### 打开现有历史
 
-每个连接都会禁用 SQLite trusted schema 与内存映射 I/O、验证所请求的 journal mode，并固定 `synchronous=FULL`，保证成功返回的追加在操作系统崩溃或断电后依然持久。在 POSIX 上，数据库父目录和文件必须属于当前用户，父目录不得允许组或其他用户写入，文件也不得授予任何组或其他用户权限；Windows 还会拒绝符号链接和非普通文件，ACL 限制则由部署方负责。路径与所有权失败会拒绝插件初始化；Node 的 SQLite 驱动在首次持久化操作时才延迟加载。普通 `create` 会保持惰性直到首次 append，而 `ensureMaterialized` 会写入一条没有事件行的会话元数据记录。
+首次 read 或 write open 通过版本迁移链解码选定的 JSONL 代次，然后将当前逻辑历史导入 SQLite。导入保留元数据、事件顺序、来源坐标和继承标记。它创建独立根 Segment，并保留 JSONL 源文件字节。导入后的 Session 及其后续事件通过 SQLite 重新打开。
+
+活跃的 JSONL 写者保持所有权，直到关闭。SQLite read open 等待该所有权释放；竞争的 write open 会被拒绝。取消或提供者卸载会停止等待。导入后，读者可以在 SQLite 写者仍活跃时打开。`stat()` 和 `list()` 只观察元数据，不导入历史。
+
+<a id="archiving-idle-sessions"></a>
+### 归档闲置 Session
+
+`coldAfterDays` 为正整数时（默认 `30` 天），数据库打开后会启动后台归档，此后每小时检查一次。闲置时间从 Session 创建时间、最后一个事件的时间和上次记录的打开时间中的最新值算起。启用归档时，提供者记录创建与打开时间，每个 Session 每小时最多刷新一次打开水位。共享 SQLite fork 历史的 Session、含升级搁置不可读事件的 Session、没有事件的 Session，以及 JSONL 大于 256 MiB 的日志仍保存在 SQLite 中。
+
+提供者在 `<root>/.segments/sessions.sqlite.cold/` 中为每个归档的 Session 写入一个 Zstandard 12 级压缩的 JSONL 帧。这些内部文件不会替换已导入的 JSONL 代次，`recovery: replace` 在移动损坏数据库时会把归档目录一并移到一旁。数据库保留 Session 元数据、事件信封（`codec` 为 254，`data` 为空 blob）及已有派生行。以读或写方式打开时，提供者先将事件内容恢复至 SQLite 再返回句柄；从已归档 Session fork 非空前缀时也会恢复并把父 Segment 固定为内联存储；`stat()`、`list()` 以及针对信封或派生表的 SQL 查询不执行恢复。另一个进程中已打开的读句柄可直接读取归档，不触发恢复。归档缺失或损坏时拒绝打开，不退回到旧 JSONL 历史。
+
+备份时，请停止所有写入进程，同时备份 SQLite 数据库和归档目录。归档释放的 SQLite 页可以复用，但数据库文件不会缩小。如需向文件系统返还空间，请[显式整理数据库](#compact-the-store)。
+
+<a id="compact-the-store"></a>
+### 整理数据库
+
+归档会在 `sessions.sqlite` 内释放空闲页供后续写入直接复用，但数据库文件本身不会缩小。如需把未用页归还给文件系统，请停止所有使用该存储根目录的 DSH 进程，并在磁盘有余量重写数据库时运行 `sqlite3 <root>/.segments/sessions.sqlite 'VACUUM;'`；该操作不会改动冷归档。
+
+提供者内部同时实现了基于独立线程的 `compactStorage()` 方法（执行 `VACUUM` 与 `PRAGMA wal_checkpoint(TRUNCATE)`，期间本地写入排队等待），不暴露在 `ctx.sessionPersistence` 上；取舍原因见[冷存储决策记录](../../../.agents/notes/implemented/architecture/2026-11-26-sqlite-cold-sessions.zh.md)。
+
+### 持久化与关闭
+
+直接 append、实时 Session 事件和持久化检查点使用同一个句柄。`flush()` 排空待写事件；写句柄关闭及提供者卸载会完成已接收的写入，再释放所有权。自动写入失败会保留待写批次并暂停自动写入；下一个显式检查点重试，并报告仍然存在的失败。
+
+并发写者的编码批次一起进入队列时共用一个事务。每个批次有独立的保存点：批次自身的失败只拒绝该批次，其余批次照常提交；结束整个事务的错误则拒绝整组。路由发布在提交后进行，各批次独立完成或拒绝。提交或回滚结果未知时，提供者在重启前不可用。
 
 -----
 
@@ -85,52 +116,32 @@ await ctx.sessionPersistence.append(id, events)
 ## 理解实现
 
 <details>
-<summary>实现细节——点击展开</summary>
+<summary>实现内部细节——点击展开</summary>
 
-本节解释提供方背后的设计决策，并指出实现它们的代码位置；可观察行为已在[使用本包](#use-this-package)中完整说明。
+插件提供原有持久化服务，并在隔离的服务上下文中使用 JSONL 提供者读取旧历史。导入取得 Session 的文件租约，在数据库事务中提交元数据和事件，然后记录 SQLite 路由。write open 在交接过程中保持租约。
 
-### 设计理念
+SQLite 保存 Session 元数据、前驱关联的 Segment 元数据和事件。`sessions` 以 JSON 保存每个 header，其字段作为生成列；header 损坏时这些列为 NULL。`segments` 记录每个 Segment 的父 Segment 和 `base_seq`，即其第一个事件的 Session 序号，也就是它在父 Segment 中的切点。`segment_paths` 为每个 Segment 列出它自身和每个祖先，以及一个不含端点的序号上界，该成员中序号小于它的事件属于此 Segment 的历史；插入 Segment 时由触发器填充，因此读取和视图都不需要递归。`events` 每个事件一行，以 `(segment_id, seq)` 为键，其中 `seq` 是 Session 序号。Segment 的事件数等于其最后一行的序号加一。读取按该键选出每个 Segment 的范围，在 JavaScript 线程上解码各行，每处理一组事件让出一次；缺失的行、未知的 codec、无法解码的字节或无效的事件都会以存储损坏拒绝读取。触发器拒绝删除事件和改动 Segment 的祖先关系，仅允许在内联存储和冷存储之间移动事件内容。视图 `segment_extents`、`session_heads` 和 `session_segments` 属于提供者内部：前两个供它的语句读取每个 Segment 的事件数，以及每个 Session 的 `head_segment_id` 所指的 Segment；每个 `session_*` 视图出于同样的原因连接 `session_segments`。
 
-本提供方建立在一个分离与三项承诺之上：
+派生表由事件填充，提供者自身从不读取。每个 `Derivation` 声明一张以 `(segment_id, seq)` 为键的表、它读取的事件类型，以及一个把事件映射为一行的纯函数；存储会添加 `session_<name>` 视图。`derivations` 记录每张表的版本，以及表落后时已处理到的 `event_no`。表缺失、表的已存版本与其 derivation 不同，或表被加入已有事件的存储（例如升级后的存储）时，会在打开后以有界事务删除并从事件重新填充。已存的表若在当前构建中没有对应的 derivation，会被保留并标记为从该处起落后，待其 derivation 恢复后补齐。derivation 抛出异常，或其表拒绝某一行时，会跳过该行，绝不会导致追加失败；每张表首次出现这类失败时记录一条指明该事件的警告。导致事务终止的失败则会使该次追加连同其事件一起失败。
 
-- **逻辑约定，物理格式。** 调用方始终读写普通的 `SessionEvent[]`；行如何打包、存储与压缩是本包私有的存储行为。
-- **schema 拥有格式。** Schema 19 是冻结的物理约定：任何其他版本、外来标识或意外 schema 对象的数据库都会被拒绝，绝不迁移。改变 schema、行 codec、page size 或字典字节都需要新的 schema 版本。
-- **持久性是默认值。** 追加在立即事务中以 `synchronous=FULL` 提交，成功返回的 `append()` 意味着该批次已持久。普通追加仅插入：更早的事件行永远不会被重写。
-- **在严格边界内追求效率。** 打包与压缩让数据库保持小巧，但每个上限都是硬性格式边界——每个打包行至多表示 1,024 个事件、1 MiB 载荷。
+打开数据库时会依次执行 [migrations/](src/migrations/index.ts) 中的升级步骤：每一步在打开数据库的事务内把已存 schema 升级一个版本，因此某一步失败时文件保持不变。从版本 1 出发的一步把早先的帧布局改写为事件行，并保留 Segment 标识、祖先关系和继承计数；它按信封复制每个事件，因此当前构建不认识的事件类型也会被升级，待其 Session 被读取时再作判断。含有无法读取事件的帧会被记入日志并原样复制到 `frames_set_aside`；每个这样的事件由一行任何读取方都不解码的记录代替，帧的字节无法拆成事件时则由一行代替整帧，所以升级后读取失败的位置与升级前完全相同，其余 Session 照常升级。每一步改写数据库期间进程被阻塞，所以提供者会在该步开始前记录日志。某一步失败时，打开操作以 `SESSION_STORAGE_UPGRADE` 被拒绝，提供者在重启前不再重试。外来的数据库、比当前构建更新的版本，或缺少当前表的数据库会以 `SESSION_STORAGE_FORMAT` 被拒绝。
 
-打包行基础由 [SQLite 物理分片行决策](../../../.agents/notes/implemented/architecture/2026-08-18-sqlite-physical-chunk-row-compression.zh.md)记录；当前压缩、键和 page-size 选择由[持久化延迟与 page size 决策](../../../.agents/notes/implemented/architecture/2026-08-25-persistence-latency-and-page-size.zh.md)记录。
+发布 schema 前先启用 WAL，防止并发读者阻碍首次模式切换。日志模式的锁竞争会在五秒 busy 等待预算内重试，此时尚未写入 schema 或 Session；持续的锁竞争及其他失败仍会报告。后端负责写入队列、实时事件缓冲、事务完成和句柄清理；调用方不直接访问 Segment。
 
-### 源码地图
-
-| 文件 | 职责 |
+| 源码 | 职责 |
 |---|---|
-| [`src/index.ts`](src/index.ts) | 插件入口：`Config` schema、服务注册、协调器接线 |
-| [`src/store.ts`](src/store.ts) | 存储原语：事务追加、读取、修复、路径与所有权验证 |
-| [`src/schema.ts`](src/schema.ts) | schema 归属：版本门禁、连接加固、行解码 |
-| [`src/codec.ts`](src/codec.ts) | 打包：哪些 `assistant/chunk` 连续段成为打包行、大小上限 |
-| [`src/compression.ts`](src/compression.ts) | 物理编码：字典压缩、序列列表、行扫描与解码 |
-| [`src/sql.ts`](src/sql.ts) + [`resources/sql/`](resources/sql/) | 所有 SQL 语句均为打包的闭名资源 |
-| [`src/invariant.ts`](src/invariant.ts) | 不变式伴生插件（无运行时不变式；打包只能通过数据库往返观察） |
-
-### 数据库 schema
-
-全新数据库包含三张 STRICT 表，定义于 [`resources/sql/schema.sql`](resources/sql/schema.sql)：
-
-| 表 | 用途 |
-|---|---|
-| `persistence_state` | 单行存储标识 |
-| `sessions` | 每个会话一行：头部字段加单调递增的 revision |
-| `events` | 物理事件行：一个逻辑事件，或一个打包连续段 |
-
-确切的列定义见 [`resources/sql/schema.sql`](resources/sql/schema.sql)。`sessions.id` 是内部整数键，`sessions.session_key` 保留公开会话 id。`events.data` 存放文本或可独立解码的 Zstandard blob；仅在结果更小时才使用 schema 自有的共享字典压缩。`events.source_event_seqs` 使用带 tag 的 delta 或 run 编码。标量逻辑事件的 `events.is_packed` 为 `0`，打包分片连续段的该值为 `1`，因此类型与物理分片标签同名的标量事件仍然明确。打包行沿用其首个逻辑事件的 `seq`，因此在复合主键 `(session_id, seq)` 下，物理顺序就是逻辑顺序。
-
-### 写入路径
-
-每次追加都会开启立即事务、重新验证 schema 归属、检查已存尾部以防止陈旧写入方扩展日志、只打包新批次、插入对应行、递增一次会话 revision，然后提交。协调器按配置窗口聚合实时事件，因此高频流会产生更大的打包行，而物理写入量始终与新持久批次成正比。
-
-### 读取与恢复
-
-完整读取先反向定位最后一个有效 `turn/end`，再按正向顺序把每个物理行解码为其逻辑事件，并拒绝已提交前缀中的缺口或格式错误行。格式错误的最后一行被视为撕裂尾部：执行恢复的加载可以在写锁下删除它，并用合成闭合事件关闭日志。后缀读取（`readFrom`）只检查可能包含目标序列的物理跨度，因此永远不会解析无关的更早行。
+| [persistence.ts](src/persistence.ts) | 服务路由和 JSONL 的持久接管。 |
+| [migration.ts](src/migration.ts) | 导入排序、所有权交接和取消。 |
+| [sqlite.ts](src/sqlite.ts) | 数据库、Segment 访问、句柄和持久化。 |
+| [schema.ts](src/schema.ts) | 当前的 schema 版本、应用 id，以及每个当前数据库都有的表。 |
+| [resources/sql/](resources/sql/schema/v3.sql) | 静态 SQL，包括按版本存放的 schema 脚本，以及事件、派生表和归档查询。已发布的 schema 脚本和升级语句不可修改。 |
+| [sql.ts](src/sql.ts) | `resources/sql/` 的唯一读取方：封闭的文件名列表及其文本。 |
+| [migrations/](src/migrations/index.ts) | 打开数据库：创建、依次执行的升级步骤和拒绝；每种已停用的布局一个模块，它只读取自己的 `upgrade/` 文件和它所写版本的 schema 文件。 |
+| [row.ts](src/row.ts) | 事件行编码：信封列，以及以 JSON 文本或单个 Zstandard 帧存储的 `data`。 |
+| [cold.ts](src/cold.ts) | 整段 Session 的 Zstandard 12 级 JSONL 归档写入与校验读取。 |
+| [vacuum.ts](src/vacuum.ts)、[worker.ts](src/worker.ts) | 在独立线程连接上执行显式 `VACUUM` 与 WAL 截断。 |
+| [derive.ts](src/derive.ts) | 派生表：`Derivation` 接口、随事件写入，以及从事件重建。 |
+| [derivations.ts](src/derivations.ts) | 内置的 derivation 及其读取的事件成员。 |
 
 </details>
 
@@ -139,53 +150,59 @@ await ctx.sessionPersistence.append(id, events)
 <a id="further-exploration"></a>
 ## 进一步探索
 
-当包级约定不够用时阅读以下页面。它们从共享持久化模型逐步进入穷尽式配置，以及物理布局背后的决策证据。
-
-- [会话持久化子系统](../../../docs/subsystems/persistence.zh.md)——后端无关的服务语义与提供方关系。
-- [会话包映射](../README.zh.md)——相邻的持久化、投影、标题与遥测包。
-- [生成配置目录](../../../docs/config-catalog.zh.md#deepseek-aidsh-session-persistence-sqlite)——每个受支持配置字段及其源声明。
-- [SQLite 物理分片行决策](../../../.agents/notes/implemented/architecture/2026-08-18-sqlite-physical-chunk-row-compression.zh.md)——打包布局背后的理由、备选方案与测量。
-- [持久化延迟与 page size 决策](../../../.agents/notes/implemented/architecture/2026-08-25-persistence-latency-and-page-size.zh.md)——501 会话基准与 schema-19 存储取舍。
+- [Session 持久化](../session-persistence/README.zh.md) — 公共服务和句柄语义。
+- [JSONL 持久化](../session-persistence-jsonl/README.zh.md) — 物理代次和版本迁移。
+- [持久化子系统](../../../docs/subsystems/persistence.zh.md) — 恢复及面向调用方的 API。
 
 -----
 
 <a id="model-experience"></a>
 ## 模型体验
 
-### 恢复的对话历史
+### 恢复的历史
 
-#### 模型看到什么
+#### 模型实际看到什么
 
-没有 SQLite 专有内容。恢复会还原与 JSONL 后端相同的逻辑事件和派生消息；物理打包标签永远不会进入提示词、工具、回放或实时 `session/event` 投递。
+此提供者不增加提示词或工具 schema。恢复的 `user/message` 和 `assistant/message` 事件提供相同的对话历史；Session 调用方负责 interrupted-turn 修复。
 
 #### Token 影响
 
-实时请求 token 为零。恢复只为保留的逻辑历史和当前请求信封消耗 token。
+存储不增加 token。恢复历史仍有正常的对话成本。
 
 #### KV Cache 影响
 
-物理打包不会改变请求前缀。提供方缓存复用取决于重建历史、当前信封与模型路由，与其他持久化后端完全相同。
+存储保留事件顺序，不改写模型请求前缀。
 
-## 已知限制与延期工作
+## 已知限制与待办
 
 <a id="known-limitations-and-deferred-work"></a>
 
+选择此提供者时适用以下约束。
 
-这些限制说明本提供方何时不合适，或何时需要特别的运维注意。它们是当前包约束，不是通用 SQLite 对比或任务积压。
-
-- **预发布设计，无迁移**——schema 19 是临时的 SQLite 专用设计；不保证 schema 稳定性或迁移支持。
-- **打包依赖批次边界**——被写后窗口或显式 flush 拆开的兼容连续段仍分属不同物理行；这避免了重写先前行，代价是打包比例依赖时序。
-- **同步 SQLite 与压缩**——Node 的 SQLite 驱动与 Zstandard 调用会阻塞 JavaScript 线程。
-- **忙等待阻塞事件循环**——SQLite 在同步调用内部等待；竞争写入方最长可让线程停顿配置的 `busyTimeoutMs`。
-- **外部 SQL 读取方必须解码物理行**——打包的 `events.type`（`text-chunks`、`reasoning-chunks`、`tool-call-chunks`）不是逻辑事件类型；受支持的消费方通过本提供方读取。
-- **没有删除或历史压缩**——普通追加仅插入，没有任何机制移除旧行。
+- 首次读取旧历史会写入 SQLite 数据库，因此需要存储根目录的写权限。
+- 保留的 JSONL 文件只包含导入前缀，不包含后续 SQLite 事件；单靠它们无法恢复最新历史。
+- 所有写入已导入 Session 的进程都必须使用 SQLite 提供者。
+- SQLite 接受当前 Session 格式；未来事件格式升级需要独立的 SQLite 历史迁移。
+- 其他 SQL 客户端没有 Zstandard 函数时无法读取以 `codec` 1 存储的 `data`；其余各列、派生表和小事件仍可读取。
+- 派生表即内置的四张：没有设置可以关闭它们，也没有服务可供其他插件注册 `Derivation`。
+- 不同构建的进程不得同时写入同一个数据库。较新的构建升级 schema 之后，较早的构建会失败。持有某个 derivation 的构建打开数据库时会补齐对应的派生表；如果此时缺少该 derivation 的构建仍有进程在运行并在此后继续追加，这些事件的派生行会一直缺失，直到该表的版本变化。
+- 打开时如果遇到其他进程持有的写锁（例如正在进行的升级），所在进程会被阻塞五秒的 busy 超时，随后在所有平台上都以 `SESSION_STORAGE_LOCKED` 失败。SQLite 在进程退出时释放锁，所以超出超时的锁属于仍在运行的写者；替换它的文件会让该写者继续写入没有任何 Session 读取的字节。请关闭另一个进程后重新打开。
+- 恢复是把损坏的数据库移到一旁而不是删除，所以每次恢复都会在存储根留下一份完整副本。不再需要其 Session 后，请删除 `*.unreadable-*` 文件。
+- Session 无法删除，因此 fork 之间共享的存储永远不会回收。
+- 恢复归档 Session 会在一个事务中提交全部内容，不会出现部分恢复。
+- 全文 Session 搜索需要配置持久化索引 `path`；使用 `:memory:` 时启动会重建索引并重新打开每个已建索引的冷 Session。
+- 新建或重建的派生表在 Session 重新打开之前无法从归档内容生成行。
+- 进程中断留下的无引用归档不会自动清理。
+- 在线空间整理（`compactStorage()`）属于本提供者内部方法，不在 `SessionPersistence` 公共服务接口上，因为其他持久化后端不需要 `VACUUM` 式空间回收，且没有外部触发入口调用它。
+- `data` 较大的事件会让其最后一页留有未用空间：4 KiB 页时为存储的 12.8%，16 KiB 页降到 12.2%。
+- 因为逐个压缩事件，存储比帧布局大。在 24.3 万事件的语料上实测为 294.3 MB，帧布局为 186.7 MB；把同样的事件按 64 个一组重新压缩得到 183.8 MB。共享压缩上下文因此能补回全部差额，但一次单事件读取需要解码整个分组：对活跃 Session 的点读慢 19 倍。行布局保留了这些读取的速度，具体数字见[决策记录](../../../.agents/notes/implemented/architecture/2026-11-25-sqlite-event-rows-and-derived-tables.zh.md)。
 
 <a id="dev-note"></a>
 ### 开发备注
 
 <details>
-<summary>维护者的工作上下文——点击展开</summary>
+<summary>维护者工作上下文——点击展开</summary>
 
-501 会话语料包含私有会话数据，因此不提交到仓库。汇总方法、完整结果与未采用候选记录在[持久化延迟与 page size 决策](../../../.agents/notes/implemented/architecture/2026-08-25-persistence-latency-and-page-size.zh.md)中；schema 19 以打包资源及测试固定的字典摘要为准。
+无。
 
 </details>

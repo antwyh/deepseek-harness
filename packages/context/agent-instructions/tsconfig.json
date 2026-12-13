@@ -24,16 +24,28 @@
       "path": "../../core/session"
     },
     {
+      "path": "../../core/session-store"
+    },
+    {
       "path": "../../core/tools"
     },
     {
       "path": "../../fs/fs"
     },
     {
+      "path": "../../fs/fs-local"
+    },
+    {
+      "path": "../../experimental/exec-host"
+    },
+    {
+      "path": "../../experimental/tool-exec-host"
+    },
+    {
       "path": "../../util/home-paths"
     },
     {
-      "path": "../../runtime-diagnostics/invariants"
+      "path": "../../session/working-directory"
     }
   ]
 }

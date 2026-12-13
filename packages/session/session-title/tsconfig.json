@@ -21,16 +21,20 @@
       "path": "../../util/brand"
     },
     {
-      "path": "../../runtime-diagnostics/invariants"
-    },
-    {
       "path": "../../llm/llm"
     },
     {
       "path": "../../core/session"
     },
     {
+      "path": "../../core/session-store"
+    },
+    {
       "path": "../session-projection"
+    },
+    {
+      "path": "../../core/agent"
+
     }
   ]
 }

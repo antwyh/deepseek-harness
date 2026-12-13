@@ -30,13 +30,16 @@
       "path": "../../core/session"
     },
     {
+      "path": "../../core/session-store"
+    },
+    {
       "path": "../../credentials/credentials"
     },
     {
-      "path": "../../settings/settings"
+      "path": "../../util/http-proxy"
     },
     {
-      "path": "../../runtime-diagnostics/invariants"
+      "path": "../../account/deepseek-auth"
     }
   ]
 }

@@ -24,10 +24,10 @@
       "path": "../../core/session"
     },
     {
-      "path": "../session-persistence"
+      "path": "../../core/session-store"
     },
     {
-      "path": "../../runtime-diagnostics/invariants"
+      "path": "../session-persistence"
     },
     {
       "path": "../../core/tools"

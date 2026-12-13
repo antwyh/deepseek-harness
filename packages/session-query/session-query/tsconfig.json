@@ -24,6 +24,12 @@
       "path": "../../core/session"
     },
     {
+      "path": "../../core/session-data"
+    },
+    {
+      "path": "../../core/session-store"
+    },
+    {
       "path": "../../session/session-title"
     },
     {
@@ -36,10 +42,7 @@
       "path": "../../session/session-projection"
     },
     {
-      "path": "../../session/session-projection-cache"
-    },
-    {
-      "path": "../../runtime-diagnostics/invariants"
+      "path": "../../session/session-format-catalog"
     }
   ]
 }

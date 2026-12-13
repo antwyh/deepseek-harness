@@ -9,6 +9,12 @@
   ],
   "references": [
     {
+      "path": "../../util/crypto"
+    },
+    {
+      "path": "../../util/text-search"
+    },
+    {
       "path": "../../../vendor/cosmokit"
     },
     {
@@ -16,6 +22,9 @@
     },
     {
       "path": "../../../vendor/schemastery"
+    },
+    {
+      "path": "../../spill/spill"
     },
     {
       "path": "../../util/output-retention"
@@ -27,13 +36,16 @@
       "path": "../../core/session"
     },
     {
+      "path": "../../core/session-store"
+    },
+    {
       "path": "../../core/agent"
     },
     {
-      "path": "../../compaction/compaction"
+      "path": "../../core/system-prompt"
     },
     {
-      "path": "../../runtime-diagnostics/invariants"
+      "path": "../../compaction/compaction"
     },
     {
       "path": "../../session-query/session-query"
@@ -42,10 +54,10 @@
       "path": "../../session/session-projection"
     },
     {
-      "path": "../../session/session-projection-cache"
+      "path": "../../session/session-title"
     },
     {
-      "path": "../../session/session-title"
+      "path": "../../subagent/subagent"
     }
   ]
 }

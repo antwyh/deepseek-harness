@@ -1,7 +1,12 @@
 /** Reconnecting lifecycle for one single-consumer Remote stream. */
 
+import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client'
-import { RemoteStreamCarrierError } from './stream-client.ts'
+import {
+  isRemoteStreamCarrierFailure,
+  RemoteStreamSocketLostError,
+  type RemoteStreamCarrierFailure,
+} from './stream-client.ts'
 
 /** One item annotated with the physical Remote-stream generation that delivered it. */
 export interface RemoteStreamItem<Item> {
@@ -21,19 +26,22 @@ export interface RemoteStreamOptions<Item> {
   readonly name: string
   /** Open one physical generation of the logical stream. */
   readonly open: (signal: AbortSignal) => AsyncIterable<Item>
-  /** Classify a normal generation end after or before its opening item was accepted. */
+  /**
+   * Classify a normal generation end after or before its opening item was accepted; a returned error whose `code` is
+   * `gateway/carrier-lost` reconnects, and any other error is terminal.
+   */
   readonly ended: (accepted: boolean) => Error
   /** Observe a retryable carrier loss before the supervisor waits or reopens. */
-  readonly carrierFailed?: (error: RemoteStreamCarrierError) => void
+  readonly carrierFailed?: (error: RemoteStreamCarrierFailure) => void
 }
 
 /**
  * Reopens one logical Remote stream across carrier generations.
  *
- * The Gateway owns physical retry timing, cancellation, and replacement. The
- * domain consumer owns its opening item and every later item, and calls
- * {@link RemoteStreamItem.accept} only after validating the opening
- * baseline or cursor.
+ * Connection owns physical retry timing; Gateway performs each requested
+ * replacement. The domain consumer owns its opening item and every later
+ * item, and calls {@link RemoteStreamItem.accept} only after validating the
+ * opening baseline or cursor.
  */
 export class RemoteStream<Item> implements AsyncIterable<RemoteStreamItem<Item>> {
   private readonly lifetime = new AbortController()
@@ -128,16 +136,24 @@ export class RemoteStream<Item> implements AsyncIterable<RemoteStreamItem<Item>>
         } catch (error) {
           if (isAborted(this.lifetime.signal)) return
           if (revision !== this.revision) continue
-          if (!(error instanceof RemoteStreamCarrierError)) throw error
+          if (!isRemoteStreamCarrierFailure(error)) throw terminalStreamFailure(error)
           this.options.carrierFailed?.(error)
           if (revision !== this.revision) continue
-          attempt++
+          // A socket loss spends no retry: every stream on the socket fails with it.
+          if (!(error instanceof RemoteStreamSocketLostError)) attempt++
+          // The failed generation's items stop being valid now, not when the retry wait ends; restart() still
+          // interrupts the wait through its own controller.
+          generationAbort.abort(new Error(`${this.options.name} generation ended`))
+          const retryAbort = new AbortController()
+          this.generationAbort = retryAbort
           try {
-            await waitForRemoteStreamRetry(this.connection, error, attempt, signal)
+            await waitForRemoteStreamRetry(
+              this.connection, error, attempt, AbortSignal.any([this.lifetime.signal, retryAbort.signal]),
+            )
           } catch (retryError) {
             if (isAborted(this.lifetime.signal)) return
             if (revision !== this.revision) continue
-            throw retryError
+            throw terminalStreamFailure(retryError)
           }
         } finally {
           this.generationAbort = undefined
@@ -158,13 +174,18 @@ export class RemoteStream<Item> implements AsyncIterable<RemoteStreamItem<Item>>
 
 async function waitForRemoteStreamRetry(
   connection: Pick<ConnectionHandle, 'generation'>,
-  error: RemoteStreamCarrierError,
+  error: RemoteStreamCarrierFailure,
   attempt: number,
   signal: AbortSignal,
 ): Promise<void> {
   signal.throwIfAborted()
-  if (connection.generation.getSnapshot() !== undefined) {
-    if (attempt === 1) return
+  // Connection withdraws a lost socket's generation only later, and reopening before the next generation is ready
+  // would queue this stream's opening items ahead of the readiness item on the replacement socket.
+  const socketLoss = error instanceof RemoteStreamSocketLostError
+  const stale = socketLoss ? error.lostGeneration : undefined
+  const current = connection.generation.getSnapshot()
+  if (current !== undefined && current !== stale) {
+    if (socketLoss || attempt === 1) return
     throw error
   }
   await new Promise<void>((resolve, reject) => {
@@ -181,7 +202,8 @@ async function waitForRemoteStreamRetry(
       else reject(failure)
     }
     const inspect = (): void => {
-      if (connection.generation.getSnapshot() !== undefined) finish()
+      const generation = connection.generation.getSnapshot()
+      if (generation !== undefined && generation !== stale) finish()
     }
     const aborted = (): void => {
       finish(new Error('Remote stream retry aborted', { cause: signal.reason }))
@@ -195,6 +217,22 @@ async function waitForRemoteStreamRetry(
   })
 }
 
+/**
+ * Mark a terminal escape before it crosses the stream boundary: consumers
+ * discriminate failures by code, so an unmarked throw reads as a local bug.
+ * Marked failures pass through verbatim. A carrier failure never escapes as a
+ * terminal outcome — it stays the retry-internal signal fed to `carrierFailed`
+ * and the `ended(true)` retry trigger.
+ */
+function terminalStreamFailure(error: unknown): Error {
+  return remoteErrorOf(error) ?? new RemoteError(
+    'gateway/internal',
+    error instanceof Error ? error.message : String(error),
+    {},
+    { cause: error },
+  )
+}
+
 function isAborted(signal: AbortSignal): boolean {
   return signal.aborted
 }
@@ -204,7 +242,7 @@ async function closeRemoteStreamIterator<Item>(
 ): Promise<void> {
   try {
     await iterator.return?.()
-  } catch {
+  } catch (_iteratorReturnFailed) {
     // The disposed logical stream has no remaining consumer for cancellation failures.
   }
 }
